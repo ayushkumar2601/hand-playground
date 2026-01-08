@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Gesture Playground</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            width: 100%;
+            height: 100%;
+            background: #0a0a0f;
+            overflow: hidden;
+            font-family: 'Segoe UI', sans-serif;
+        }
+        #container {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        #video {
+            display: none;
+        }
+        #canvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        #status {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            color: #0ff;
+            font-size: clamp(12px, 2vw, 16px);
+            text-shadow: 0 0 10px #0ff;
+            z-index: 10;
+        }
+        #gesture-info {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            color: #0ff;
+            font-size: clamp(10px, 1.5vw, 14px);
+            text-shadow: 0 0 8px #0ff;
+            z-index: 10;
+            line-height: 1.6;
+        }
+        @media (max-width: 600px) {
+            #gesture-info {
+                bottom: 10px;
+                left: 10px;
+            }
+            #status {
+                top: 10px;
+                left: 10px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <video id="video" playsinline></video>
+        <canvas id="canvas"></canvas>
+        <div id="status">Initializing camera...</div>
+        <div id="gesture-info">
+            <div>🤏 Left Pinch: Draw blocks (auto-aligns to grid)</div>
+            <div>✊ Right Fist: Move blocks</div>
+            <div>✊✊ Both Fists: Reset</div>
+            <div>🖐🖐 Both Open: Rotate structure</div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.min.js"></script>
+    <script>
+
+// ============================================
+// CONFIGURATION & STATE
+// ============================================
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+// Block storage - grid-based 3D coordinates
+let blocks = new Map(); // Key: "x,y,z" -> block data
+
+// 3D rotation angles
+let rotationX = 0;
+let rotationY = 0;
+
+// Offset for moving blocks
+let blockOffset = { x: 0, y: 0 };
+
+// Previous palm position for smooth movement
+let prevPalmPos = null;
+
+// Grid size for auto-alignment (pixels)
+const GRID_SIZE = 40;
+const CUBE_SIZE = 36; // Slightly smaller than grid for gaps
+
+// Gesture state tracking
+let gestureState = {
+    leftPinching: false,
+    bothFistsFrames: 0,
+    bothOpenFrames: 0
+};
+
+// ============================================
+// GESTURE DETECTION FUNCTIONS
+// ============================================
+
+function distance(p1, p2) {
+    return Math.sqrt(
+        Math.pow(p1.x - p2.x, 2) + 
+        Math.pow(p1.y - p2.y, 2) + 
+        Math.pow((p1.z || 0) - (p2.z || 0), 2)
+    );
+}
+
+/**
+ * Detect pinch: thumb tip (4) close to index tip (8)
+ */
+function isPinching(landmarks) {
+    const thumbTip = landmarks[4];
+    const indexTip = landmarks[8];
+    return distance(thumbTip, indexTip) < 0.06;
+}
+
+/**
+ * Detect fist: all fingertips curled toward palm
+ */
+function isFist(landmarks) {
+    const wrist = landmarks[0];
+    const middleMcp = landmarks[9];
+    const refDist = distance(wrist, middleMcp);
+    
+    const fingertips = [8, 12, 16, 20];
+    let curledCount = 0;
+    
+    for (const tipIdx of fingertips) {
+        const tip = landmarks[tipIdx];
+        const pip = landmarks[tipIdx - 2];
+        const tipToWrist = distance(tip, wrist);
+        const pipToWrist = distance(pip, wrist);
+        
+        if (tipToWrist < pipToWrist * 1.1) {
+            curledCount++;
+        }
+    }
+    
+    const thumbTip = landmarks[4];
+    const thumbCurled = distance(thumbTip, wrist) < refDist * 1.3;
+    
+    return curledCount >= 3 && thumbCurled;
+}
+
+/**
+ * Detect open palm: all fingers extended
+ */
+function isOpenPalm(landmarks) {
+    const wrist = landmarks[0];
+    const middleMcp = landmarks[9];
+    const refDist = distance(wrist, middleMcp);
+    
+    const fingertips = [8, 12, 16, 20];
+    let extendedCount = 0;
+    
+    for (const tipIdx of fingertips) {
+        const tip = landmarks[tipIdx];
+        if (distance(tip, wrist) > refDist * 1.8) {
+            extendedCount++;
+        }
+    }
+    
+    const thumbExtended = distance(landmarks[4], wrist) > refDist * 1.2;
+    return extendedCount >= 4 && thumbExtended;
+}
+
+function getPalmCenter(landmarks) {
+    const wrist = landmarks[0];
+    const middleMcp = landmarks[9];
+    return {
+        x: (wrist.x + middleMcp.x) / 2,
+        y: (wrist.y + middleMcp.y) / 2
+    };
+}
+
+function getHandSide(landmarks, handedness) {
+    return handedness === 'Left' ? 'right' : 'left';
+}
+
+// ============================================
+// 3D MATH UTILITIES
+// ============================================
+
+/**
+ * Rotate a 3D point around X and Y axes
+ */
+function rotatePoint(x, y, z, angleX, angleY) {
+    // Rotate around X axis
+    let cosX = Math.cos(angleX);
+    let sinX = Math.sin(angleX);
+    let y1 = y * cosX - z * sinX;
+    let z1 = y * sinX + z * cosX;
+    
+    // Rotate around Y axis
+    let cosY = Math.cos(angleY);
+    let sinY = Math.sin(angleY);
+    let x1 = x * cosY + z1 * sinY;
+    let z2 = -x * sinY + z1 * cosY;
+    
+    return { x: x1, y: y1, z: z2 };
+}
+
+/**
+ * Project 3D point to 2D screen coordinates
+ */
+function project(x, y, z, centerX, centerY) {
+    const perspective = 600;
+    const scale = perspective / (perspective + z);
+    return {
+        x: centerX + x * scale,
+        y: centerY + y * scale,
+        scale: scale
+    };
+}
+
+// ============================================
+// BLOCK MANAGEMENT
+// ============================================
+
+/**
+ * Snap position to grid
+ */
+function snapToGrid(value) {
+    return Math.round(value / GRID_SIZE) * GRID_SIZE;
+}
+
+/**
+ * Add a block at grid-aligned position
+ */
+function addBlock(canvasX, canvasY) {
+    // Snap to grid for auto-alignment
+    const gridX = snapToGrid(canvasX - blockOffset.x);
+    const gridY = snapToGrid(canvasY - blockOffset.y);
+    const gridZ = 0; // Blocks placed at z=0
+    
+    const key = `${gridX},${gridY},${gridZ}`;
+    
+    if (!blocks.has(key)) {
+        blocks.set(key, {
+            x: gridX,
+            y: gridY,
+            z: gridZ,
+            hue: (blocks.size * 25) % 360,
+            createdAt: Date.now()
+        });
+    }
+}
+
+function resetBlocks() {
+    blocks.clear();
+    blockOffset = { x: 0, y: 0 };
+    rotationX = 0;
+    rotationY = 0;
+    statusEl.textContent = 'Playground reset!';
+    setTimeout(() => { statusEl.textContent = 'Tracking hands...'; }, 1000);
+}
+
+
+// ============================================
+// 3D CUBE RENDERING
+// ============================================
+
+/**
+ * Draw a 3D cube with neon effect
+ */
+function drawCube(block, centerX, centerY) {
+    const size = CUBE_SIZE / 2;
+    
+    // Calculate center position relative to structure center
+    const cx = block.x + blockOffset.x - centerX;
+    const cy = block.y + blockOffset.y - centerY;
+    const cz = block.z;
+    
+    // Define 8 vertices of the cube
+    const vertices = [
+        { x: cx - size, y: cy - size, z: cz - size }, // 0: front-top-left
+        { x: cx + size, y: cy - size, z: cz - size }, // 1: front-top-right
+        { x: cx + size, y: cy + size, z: cz - size }, // 2: front-bottom-right
+        { x: cx - size, y: cy + size, z: cz - size }, // 3: front-bottom-left
+        { x: cx - size, y: cy - size, z: cz + size }, // 4: back-top-left
+        { x: cx + size, y: cy - size, z: cz + size }, // 5: back-top-right
+        { x: cx + size, y: cy + size, z: cz + size }, // 6: back-bottom-right
+        { x: cx - size, y: cy + size, z: cz + size }, // 7: back-bottom-left
+    ];
+    
+    // Rotate and project all vertices
+    const projected = vertices.map(v => {
+        const rotated = rotatePoint(v.x, v.y, v.z, rotationX, rotationY);
+        return project(rotated.x, rotated.y, rotated.z, centerX, centerY);
+    });
+    
+    // Define 6 faces with vertex indices and calculate average Z for sorting
+    const faces = [
+        { verts: [0, 1, 2, 3], name: 'front' },  // Front
+        { verts: [5, 4, 7, 6], name: 'back' },   // Back
+        { verts: [4, 0, 3, 7], name: 'left' },   // Left
+        { verts: [1, 5, 6, 2], name: 'right' },  // Right
+        { verts: [4, 5, 1, 0], name: 'top' },    // Top
+        { verts: [3, 2, 6, 7], name: 'bottom' }, // Bottom
+    ];
+    
+    // Calculate face depths and normals for visibility
+    const visibleFaces = faces.map(face => {
+        const v = face.verts.map(i => projected[i]);
+        const avgZ = v.reduce((sum, p) => sum + (1 / p.scale), 0) / 4;
+        
+        // Calculate normal using cross product for backface culling
+        const ax = v[1].x - v[0].x, ay = v[1].y - v[0].y;
+        const bx = v[3].x - v[0].x, by = v[3].y - v[0].y;
+        const normal = ax * by - ay * bx;
+        
+        return { ...face, projected: v, avgZ, normal };
+    }).filter(f => f.normal > 0); // Only front-facing
+    
+    // Sort by depth (far to near)
+    visibleFaces.sort((a, b) => b.avgZ - a.avgZ);
+    
+    const hue = block.hue;
+    
+    // Draw each visible face
+    for (const face of visibleFaces) {
+        const v = face.projected;
+        
+        // Brightness based on face orientation
+        let brightness = 50;
+        if (face.name === 'top') brightness = 70;
+        if (face.name === 'front') brightness = 60;
+        if (face.name === 'right') brightness = 55;
+        
+        ctx.save();
+        
+        // Glow effect
+        ctx.shadowColor = `hsl(${hue}, 100%, 60%)`;
+        ctx.shadowBlur = 15;
+        
+        // Fill face
+        ctx.beginPath();
+        ctx.moveTo(v[0].x, v[0].y);
+        ctx.lineTo(v[1].x, v[1].y);
+        ctx.lineTo(v[2].x, v[2].y);
+        ctx.lineTo(v[3].x, v[3].y);
+        ctx.closePath();
+        
+        // Gradient fill for holographic effect
+        const gradient = ctx.createLinearGradient(v[0].x, v[0].y, v[2].x, v[2].y);
+        gradient.addColorStop(0, `hsla(${hue}, 100%, ${brightness}%, 0.85)`);
+        gradient.addColorStop(1, `hsla(${hue + 20}, 100%, ${brightness - 15}%, 0.85)`);
+        ctx.fillStyle = gradient;
+        ctx.fill();
+        
+        // Edge glow
+        ctx.strokeStyle = `hsla(${hue}, 100%, 80%, 0.9)`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        
+        ctx.restore();
+    }
+}
+
+/**
+ * Draw all blocks with depth sorting
+ */
+function drawBlocks() {
+    if (blocks.size === 0) return;
+    
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height / 2;
+    
+    // Sort blocks by depth after rotation
+    const sortedBlocks = Array.from(blocks.values()).map(block => {
+        const cx = block.x + blockOffset.x - centerX;
+        const cy = block.y + blockOffset.y - centerY;
+        const rotated = rotatePoint(cx, cy, block.z, rotationX, rotationY);
+        return { ...block, depth: rotated.z };
+    }).sort((a, b) => b.depth - a.depth);
+    
+    for (const block of sortedBlocks) {
+        drawCube(block, centerX, centerY);
+    }
+}
+
+/**
+ * Draw hand landmarks and skeleton
+ */
+function drawHand(landmarks, handedness) {
+    const side = getHandSide(landmarks, handedness);
+    const color = side === 'left' ? '#0ff' : '#f0f';
+    
+    const connections = [
+        [0, 1], [1, 2], [2, 3], [3, 4],
+        [0, 5], [5, 6], [6, 7], [7, 8],
+        [0, 9], [9, 10], [10, 11], [11, 12],
+        [0, 13], [13, 14], [14, 15], [15, 16],
+        [0, 17], [17, 18], [18, 19], [19, 20],
+        [5, 9], [9, 13], [13, 17]
+    ];
+    
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 10;
+    
+    for (const [i, j] of connections) {
+        ctx.beginPath();
+        ctx.moveTo(landmarks[i].x * canvas.width, landmarks[i].y * canvas.height);
+        ctx.lineTo(landmarks[j].x * canvas.width, landmarks[j].y * canvas.height);
+        ctx.stroke();
+    }
+    
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = '#fff';
+    ctx.shadowBlur = 8;
+    
+    for (const point of landmarks) {
+        ctx.beginPath();
+        ctx.arc(point.x * canvas.width, point.y * canvas.height, 5, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    
+    ctx.shadowBlur = 0;
+}
+
+
+// ============================================
+// MAIN PROCESSING LOOP
+// ============================================
+
+function onResults(results) {
+    // Responsive canvas sizing - fill the container while maintaining aspect ratio
+    const containerWidth = window.innerWidth;
+    const containerHeight = window.innerHeight;
+    const videoAspect = video.videoWidth / video.videoHeight;
+    const containerAspect = containerWidth / containerHeight;
+    
+    let drawWidth, drawHeight;
+    if (containerAspect > videoAspect) {
+        // Container is wider - fit to width
+        drawWidth = containerWidth;
+        drawHeight = containerWidth / videoAspect;
+    } else {
+        // Container is taller - fit to height
+        drawHeight = containerHeight;
+        drawWidth = containerHeight * videoAspect;
+    }
+    
+    canvas.width = drawWidth;
+    canvas.height = drawHeight;
+    
+    // Draw mirrored video feed
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.restore();
+    
+    // Overlay for visibility
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    // Draw 3D blocks
+    drawBlocks();
+    
+    // Process hands
+    let leftHand = null;
+    let rightHand = null;
+    
+    if (results.multiHandLandmarks && results.multiHandedness) {
+        for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+            const landmarks = results.multiHandLandmarks[i];
+            const handedness = results.multiHandedness[i].label;
+            const side = getHandSide(landmarks, handedness);
+            
+            // Mirror landmarks
+            const mirrored = landmarks.map(p => ({
+                x: 1 - p.x,
+                y: p.y,
+                z: p.z
+            }));
+            
+            if (side === 'left') leftHand = mirrored;
+            else rightHand = mirrored;
+            
+            drawHand(mirrored, handedness);
+        }
+    }
+    
+    // ============================================
+    // GESTURE PROCESSING
+    // ============================================
+    
+    const leftFist = leftHand && isFist(leftHand);
+    const rightFist = rightHand && isFist(rightHand);
+    const leftOpen = leftHand && isOpenPalm(leftHand);
+    const rightOpen = rightHand && isOpenPalm(rightHand);
+    
+    // Both fists = reset (with delay)
+    if (leftFist && rightFist) {
+        gestureState.bothFistsFrames++;
+        if (gestureState.bothFistsFrames > 30) {
+            resetBlocks();
+            gestureState.bothFistsFrames = 0;
+        }
+        statusEl.textContent = `Reset in ${Math.max(0, Math.ceil((30 - gestureState.bothFistsFrames) / 10))}...`;
+        return;
+    } else {
+        gestureState.bothFistsFrames = 0;
+    }
+    
+    // Both open palms = rotate the whole structure (horizontal X-axis rotation)
+    if (leftOpen && rightOpen) {
+        gestureState.bothOpenFrames++;
+        // Rotate only around Y axis (horizontal spin)
+        rotationY += 0.05;
+        rotationX = 0; // Keep X rotation at 0
+        
+        statusEl.textContent = 'Rotating structure...';
+        return;
+    } else {
+        gestureState.bothOpenFrames = 0;
+    }
+    
+    // Left pinch = draw blocks (grid-aligned)
+    if (leftHand && !leftFist) {
+        const pinching = isPinching(leftHand);
+        
+        if (pinching) {
+            const indexTip = leftHand[8];
+            const canvasX = indexTip.x * canvas.width;
+            const canvasY = indexTip.y * canvas.height;
+            
+            addBlock(canvasX, canvasY);
+            statusEl.textContent = `Drawing... (${blocks.size} blocks)`;
+        }
+        gestureState.leftPinching = pinching;
+    }
+    
+    // Right fist alone = move blocks
+    if (rightFist && !leftFist) {
+        const palmPos = getPalmCenter(rightHand);
+        const canvasX = palmPos.x * canvas.width;
+        const canvasY = palmPos.y * canvas.height;
+        
+        if (prevPalmPos) {
+            blockOffset.x += (canvasX - prevPalmPos.x) * 0.8;
+            blockOffset.y += (canvasY - prevPalmPos.y) * 0.8;
+            statusEl.textContent = 'Moving blocks...';
+        }
+        prevPalmPos = { x: canvasX, y: canvasY };
+    } else {
+        prevPalmPos = null;
+    }
+    
+    // Default status
+    if (!leftHand && !rightHand) {
+        statusEl.textContent = 'Show your hands to start!';
+    } else if (!gestureState.leftPinching && !rightFist) {
+        statusEl.textContent = `Tracking... (${blocks.size} blocks)`;
+    }
+}
+
+// ============================================
+// INITIALIZATION
+// ============================================
+
+async function init() {
+    const hands = new Hands({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+    });
+    
+    hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.7,
+        minTrackingConfidence: 0.6
+    });
+    
+    hands.onResults(onResults);
+    
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
+        });
+        
+        video.srcObject = stream;
+        await video.play();
+        
+        statusEl.textContent = 'Camera ready! Show your hands...';
+        
+        const camera = new Camera(video, {
+            onFrame: async () => await hands.send({ image: video }),
+            width: 1280,
+            height: 720
+        });
+        
+        camera.start();
+        
+    } catch (err) {
+        statusEl.textContent = 'Camera access denied. Please allow camera permissions.';
+        console.error('Camera error:', err);
+    }
+}
+
+// Handle window resize
+window.addEventListener('resize', () => {
+    // Canvas will auto-resize on next frame via onResults
+});
+
+init();
+    </script>
+</body>
+</html>
